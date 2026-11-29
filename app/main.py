@@ -17,7 +17,7 @@ from fastapi import FastAPI, HTTPException
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
-from . import db, dump, reports
+from . import db, dump, purge, reports
 from .config import settings
 
 
@@ -37,6 +37,19 @@ class LogCorrection(BaseModel):
     body: str | None = None
     level: str | None = None
     source: str | None = None
+    # 仅演练用：UPDATE 前先持有事务睡眠指定毫秒，用来确定性复现
+    # “清理核查期间日志被更正”的并发场景；正常维护不要传。
+    hold_ms: int | None = Field(None, ge=0, le=10000)
+
+
+class PurgeRequest(BaseModel):
+    dump_id: uuid.UUID = Field(..., description="已完成转存（committed）的编号")
+    seqs: list[int] = Field(
+        ...,
+        min_length=1,
+        max_length=purge.MAX_SEQS_PER_BATCH,
+        description="待从主表删除的流水号，至多 100 个，不可重复",
+    )
 
 
 class DumpRequest(BaseModel):
@@ -64,11 +77,13 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="部署日志维护 / 报表转存 API",
-    version="1.0.0",
+    title="部署日志维护 / 报表转存 / 成品核对清理 API",
+    version="1.1.0",
     description=(
         "值班员维护部署日志表的完整流程：长读事务报表按流水号翻页，"
-        "转存到数据库暂存区或 API 本地卷，保全未读日志后结束原事务。"
+        "转存到数据库暂存区或 API 本地卷，保全未读日志后结束原事务；"
+        "再按已完成转存的成品逐号核对来源/级别/正文，全部一致且核查期间"
+        "无更正，才从主表批量删除（至多 100 个流水号），否则整批拒绝并留痕。"
     ),
     lifespan=lifespan,
 )
@@ -124,7 +139,12 @@ def list_logs(limit: int = 50, after_seq: int = 0) -> dict[str, Any]:
 
 @app.patch("/logs/{seq}", tags=["logs"])
 def correct_log(seq: int, payload: LogCorrection) -> dict[str, Any]:
-    """更正日志（动态 SET，只改传入字段）。"""
+    """更正日志（动态 SET，只改传入字段）。
+
+    hold_ms（演练用）：先执行 UPDATE 拿到行锁，再让事务保持打开睡眠指定
+    毫秒后才提交，用来确定性制造与批量清理重叠的“核查期间更正”：
+    睡眠期间该行锁一直被持有，清理侧 FOR UPDATE NOWAIT 必然抢锁失败。
+    """
     fields, params = [], []
     for col in ("body", "level", "source"):
         val = getattr(payload, col)
@@ -140,9 +160,13 @@ def correct_log(seq: int, payload: LogCorrection) -> dict[str, Any]:
             "RETURNING seq, source, level, body, body_bytes, created_at",
             params,
         ).fetchone()
+        if row is None:
+            conn.rollback()
+            raise HTTPException(404, f"流水号 {seq} 不存在")
+        if payload.hold_ms:
+            # 行锁已持有、事务未提交：与清理窗口确定性重叠
+            conn.execute("SELECT pg_sleep(%s)", (payload.hold_ms / 1000.0,))
         conn.commit()
-    if row is None:
-        raise HTTPException(404, f"流水号 {seq} 不存在")
     return dict(row)
 
 
@@ -297,3 +321,69 @@ def long_transactions() -> dict[str, Any]:
     finally:
         verify.close()
     return {"backends": [dict(r) for r in rows]}
+
+
+# ---------------------------------------------------------------- 主表批量清理
+
+@app.post("/maintenance/purges", tags=["purge"])
+def purge_main_logs(payload: PurgeRequest) -> dict[str, Any]:
+    """按一笔已完成转存的成品，核对后从主表批量删除日志（至多 100 个流水号）。
+
+    全过才删：转存已 committed → 主表行全部读得到并锁定 → 从成品（数据库
+    report_archive 或本地卷 jsonl）按流水号实际取回记录，逐号比对
+    source/level/body → 删前 xmin 复核核查期间无更正 → 同事务删除整批。
+    任一条件不满足返回 409，整批不删，purge_job 台账记录拒绝原因。
+    """
+    try:
+        return purge.execute_purge(payload.dump_id, payload.seqs)
+    except purge.PurgeRejected as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"reason": exc.reason, "details": exc.details},
+        )
+
+
+@app.get("/maintenance/purges", tags=["purge"])
+def list_purge_jobs(limit: int = 50) -> dict[str, Any]:
+    """清理台账：每一笔通过/拒绝的批量清理（重启后仍可核查）。"""
+    return {"items": purge.list_purges(limit), "count": limit}
+
+
+@app.get("/maintenance/archive-records", tags=["purge"])
+def read_archive_records(dump_id: uuid.UUID, seq: int) -> dict[str, Any]:
+    """按转存编号 + 单个流水号，从**实际成品**取一条记录，供值班员独立核查。
+
+    只读取该流水号的正文：数据库走 report_archive 等值查询；本地卷扫描
+    jsonl 时跳过其余所有行。
+    """
+    with db.pool.connection() as conn:
+        row = conn.execute(
+            "SELECT j.report_id, j.target, j.local_path "
+            "FROM dump_job j WHERE j.dump_id = %s",
+            (dump_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, f"转存 {dump_id} 不存在")
+        if row["target"] == "database":
+            rec = conn.execute(
+                "SELECT seq, source, level, body FROM report_archive "
+                "WHERE report_id = %s AND seq = %s",
+                (row["report_id"], seq),
+            ).fetchone()
+        else:
+            rec = None
+    if row["target"] == "local_volume":
+        try:
+            found = purge._read_local_archive(
+                row["report_id"], row["local_path"], [seq]
+            )
+        except purge.PurgeRejected as exc:
+            raise HTTPException(409, exc.reason)
+        rec = vars(found[seq]) if seq in found else None
+    if rec is None:
+        raise HTTPException(404, f"成品中没有流水号 {seq} 的记录")
+    return {
+        "dump_id": str(dump_id),
+        "target": row["target"],
+        "record": {k: rec[k] for k in ("seq", "source", "level", "body")},
+    }

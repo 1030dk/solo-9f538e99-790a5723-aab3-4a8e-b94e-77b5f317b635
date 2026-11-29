@@ -70,3 +70,19 @@ CREATE TABLE IF NOT EXISTS dump_job (
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     finished_at         TIMESTAMPTZ
 );
+
+-- 6. 主表清理台账：每笔“按转存成品核对后批量删除 deploy_log”的请求留痕，
+--    服务重启后仍可在 /maintenance/purges 与 /docs 核查每一批的处置结果。
+CREATE TABLE IF NOT EXISTS purge_job (
+    purge_id        UUID PRIMARY KEY,
+    dump_id         UUID NOT NULL,                 -- 依据的“已完成转存”编号
+    target          TEXT NOT NULL CHECK (target IN ('database','local_volume')),
+    requested_seqs  BIGINT NOT NULL,               -- 请求的流水号个数（<=100）
+    deleted_seqs    BIGINT NOT NULL DEFAULT 0,     -- 实际删除个数（拒绝批为 0）
+    status          TEXT NOT NULL CHECK (status IN ('rejected','committed')),
+    reject_reason   TEXT,                          -- 整批拒绝原因（通过时为 NULL）
+    detail          JSONB NOT NULL DEFAULT '[]',   -- 逐条/分类核对明细
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_purge_job_dump ON purge_job(dump_id);
